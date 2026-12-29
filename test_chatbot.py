@@ -353,5 +353,156 @@ class TestMainLoop(unittest.TestCase):
         mock_save.assert_not_called()
 
 
+class TestExecuteCommand(unittest.TestCase):
+    def test_extract_execute_request(self):
+        self.assertIsNone(chatbot.extract_execute_request("Hello"))
+        self.assertIsNone(chatbot.extract_execute_request("/plan do something"))
+        self.assertEqual(chatbot.extract_execute_request("/execute"), "")
+        self.assertEqual(
+            chatbot.extract_execute_request("  /EXECUTE  Build AutoPilot AI "),
+            "Build AutoPilot AI",
+        )
+
+    def test_empty_execute_command_shows_usage_without_calling_provider(self):
+        provider = FakeProvider([])
+        buf = io.StringIO()
+        with patch("chatbot.get_llm_provider", return_value=provider), patch(
+            "chatbot.load_history", return_value=[]
+        ), patch("builtins.input", side_effect=["/execute", "exit"]):
+            with redirect_stdout(buf):
+                chatbot.main()
+
+        self.assertIn("Usage: /execute <your goal or task>", buf.getvalue())
+        self.assertEqual(len(provider.calls), 0)
+
+    def test_execute_confirmation_accepted_runs_orchestrator_and_prints_summary(self):
+        plan = _sample_plan()
+        provider = FakeProvider(
+            [
+                LLMResponse(text=json.dumps(plan), provider="fake", model="fake-model"),
+                LLMResponse(text="Scoped requirements drafted.", provider="fake", model="fake-model"),
+            ]
+        )
+        research_report = {
+            "topic": "Gather reliable references.",
+            "objective": "Research approaches.",
+            "status": "completed",
+            "summary": "Found two strong references.",
+            "key_findings": [],
+            "detailed_report": "Detailed report.",
+            "limitations": [],
+            "conclusion": "Complete.",
+            "sources": [],
+            "search_queries": ["portfolio approaches"],
+        }
+        buf = io.StringIO()
+        with (
+            patch("chatbot.get_llm_provider", return_value=provider),
+            patch("chatbot.load_history", return_value=[]),
+            patch("chatbot.save_history") as mock_save,
+            patch("research_agent.conduct_research", return_value=research_report) as mock_conduct,
+            patch("builtins.input", side_effect=["/execute Build a portfolio project", "yes", "exit"]),
+        ):
+            with redirect_stdout(buf):
+                chatbot.main()
+
+        output = buf.getvalue()
+        self.assertIn("Task 1: Define scope", output)
+        self.assertIn("Task 1 (Define scope): COMPLETED [general_agent]", output)
+        self.assertIn("Task 2 (Research approaches): COMPLETED [research_agent]", output)
+        self.assertIn("Overall Status: COMPLETED", output)
+        self.assertIn("Completed: 2", output)
+        mock_conduct.assert_called_once()
+        mock_save.assert_not_called()
+
+    def test_execute_confirmation_declined_does_not_run_orchestrator(self):
+        provider = FakeProvider(
+            [LLMResponse(text=json.dumps(_sample_plan()), provider="fake", model="fake-model")]
+        )
+        buf = io.StringIO()
+        with (
+            patch("chatbot.get_llm_provider", return_value=provider),
+            patch("chatbot.load_history", return_value=[]),
+            patch("chatbot.Orchestrator") as mock_orchestrator,
+            patch("builtins.input", side_effect=["/execute Build a portfolio project", "no", "exit"]),
+        ):
+            with redirect_stdout(buf):
+                chatbot.main()
+
+        output = buf.getvalue()
+        self.assertIn("Execution cancelled. Plan was not run.", output)
+        mock_orchestrator.assert_not_called()
+        self.assertEqual(len(provider.calls), 1)
+
+    def test_execute_clarification_required_does_not_execute(self):
+        provider = FakeProvider(
+            [
+                LLMResponse(
+                    text=json.dumps(_sample_plan(status="needs_clarification")),
+                    provider="fake",
+                    model="fake-model",
+                )
+            ]
+        )
+        buf = io.StringIO()
+        with (
+            patch("chatbot.get_llm_provider", return_value=provider),
+            patch("chatbot.load_history", return_value=[]),
+            patch("chatbot.Orchestrator") as mock_orchestrator,
+            patch("builtins.input", side_effect=["/execute Help me learn AI", "/cancel", "exit"]),
+        ):
+            with redirect_stdout(buf):
+                chatbot.main()
+
+        output = buf.getvalue()
+        self.assertIn("What is your target timeline?", output)
+        self.assertIn("Execution paused until clarification is provided.", output)
+        mock_orchestrator.assert_not_called()
+
+    def test_execute_planner_failure_does_not_execute(self):
+        provider = FakeProvider([])
+        buf = io.StringIO()
+        with (
+            patch("chatbot.create_plan", side_effect=PlannerError("Invalid JSON")),
+            patch("chatbot.Orchestrator") as mock_orchestrator,
+        ):
+            with redirect_stdout(buf):
+                pending, result = chatbot.run_execution(provider, "Build something")
+
+        self.assertIsNone(pending)
+        self.assertIsNone(result)
+        self.assertIn("Planner error: Invalid JSON", buf.getvalue())
+        mock_orchestrator.assert_not_called()
+
+    def test_execute_handles_execution_failure_and_sanitizes_secret(self):
+        plan = _sample_plan()
+        provider = FakeProvider(
+            [
+                LLMResponse(text=json.dumps(plan), provider="fake", model="fake-model"),
+                LLMError("Auth failed with key gsk_1234567890abcdef", provider="fake"),
+            ]
+        )
+        buf = io.StringIO()
+        with (
+            patch("builtins.input", return_value="yes"),
+            patch("research_agent.conduct_research") as mock_conduct,
+        ):
+            with redirect_stdout(buf):
+                pending, result = chatbot.run_execution(provider, "Build a portfolio project")
+
+        self.assertIsNone(pending)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.status.value, "failed")
+        self.assertEqual(result.failed_count, 1)
+        self.assertEqual(result.blocked_count, 1)
+        mock_conduct.assert_not_called()
+        output = buf.getvalue()
+        self.assertIn("Overall Status: FAILED", output)
+        self.assertIn("BLOCKED (not executed)", output)
+        self.assertNotIn("gsk_1234567890abcdef", output)
+        self.assertIn("[REDACTED_KEY]", output)
+
+
 if __name__ == "__main__":
     unittest.main()
+
