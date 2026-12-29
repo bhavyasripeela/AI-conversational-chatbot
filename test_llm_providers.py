@@ -2,9 +2,10 @@
 
 import json
 import os
+import sys
 import unittest
 import urllib.error
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from google.genai import errors
@@ -133,8 +134,11 @@ class TestProviderResponses(unittest.TestCase):
         completion = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))]
         )
-        with patch("groq.Groq") as mock_groq:
-            mock_groq.return_value.chat.completions.create.return_value = completion
+        mock_groq = MagicMock()
+        mock_groq.return_value.chat.completions.create.return_value = completion
+        fake_groq_module = ModuleType("groq")
+        fake_groq_module.Groq = mock_groq
+        with patch.dict(sys.modules, {"groq": fake_groq_module}):
             provider = GroqProvider(api_key="test-key", model="openai/gpt-oss-20b")
             response = provider.generate("hello")
         mock_groq.assert_called_once_with(api_key="test-key", timeout=60.0, max_retries=0)
@@ -247,6 +251,132 @@ class TestProviderResponses(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("Ollama is not available", message)
         self.assertIn("optional", message)
+
+    def test_ollama_think_defaults_false_and_supports_override(self):
+        class FakeResponse:
+            def __init__(self, content: str):
+                self._content = content
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                return False
+
+            def read(self):
+                return json.dumps(
+                    {"message": {"role": "assistant", "content": self._content}, "done_reason": "stop"}
+                ).encode("utf-8")
+
+        provider = OllamaProvider(model="qwen3.5:4b", host="http://127.0.0.1:11434")
+        with patch(
+            "llm.ollama_provider.urllib.request.urlopen",
+            side_effect=[FakeResponse("plain reply"), FakeResponse('{"status":"ok"}'), FakeResponse("reasoned")],
+        ) as urlopen:
+            text_resp = provider.generate("hello", temperature=0.2)
+            json_resp = provider.generate("return json", json_mode=True, max_completion_tokens=256)
+            think_resp = provider.generate("reason", think=True)
+
+        self.assertEqual(text_resp.text, "plain reply")
+        self.assertEqual(json_resp.text, '{"status":"ok"}')
+        self.assertEqual(think_resp.text, "reasoned")
+
+        sent_text = json.loads(urlopen.call_args_list[0].args[0].data.decode("utf-8"))
+        sent_json = json.loads(urlopen.call_args_list[1].args[0].data.decode("utf-8"))
+        sent_think = json.loads(urlopen.call_args_list[2].args[0].data.decode("utf-8"))
+        self.assertIs(sent_text["think"], False)
+        self.assertIs(sent_json["think"], False)
+        self.assertEqual(sent_json["format"], "json")
+        self.assertEqual(sent_json["options"], {"num_predict": 256})
+        self.assertIs(sent_think["think"], True)
+
+        think_provider = OllamaProvider(model="qwen3.5:4b", host="http://127.0.0.1:11434", think=True)
+        with patch(
+            "llm.ollama_provider.urllib.request.urlopen",
+            return_value=FakeResponse("constructor think"),
+        ) as urlopen:
+            think_provider.generate("hello")
+        sent_ctor = json.loads(urlopen.call_args.args[0].data.decode("utf-8"))
+        self.assertIs(sent_ctor["think"], True)
+
+    def test_ollama_invalid_think_raises_config_error(self):
+        for bad_value in ("false", "true", 0, 1, None):
+            with self.assertRaises(LLMConfigError):
+                OllamaProvider(model="qwen3.5:4b", host="http://127.0.0.1:11434", think=bad_value)  # type: ignore[arg-type]
+
+        provider = OllamaProvider(model="qwen3.5:4b", host="http://127.0.0.1:11434")
+        with self.assertRaises(LLMConfigError):
+            provider.generate("hello", think="no")
+
+    def test_ollama_empty_content_with_done_reason_length_raises_error(self):
+        class FakeResponse:
+            def __init__(self, body: dict):
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                return False
+
+            def read(self):
+                return json.dumps(self._body).encode("utf-8")
+
+        provider = OllamaProvider(model="qwen3.5:4b", host="http://127.0.0.1:11434")
+
+        with patch(
+            "llm.ollama_provider.urllib.request.urlopen",
+            return_value=FakeResponse(
+                {
+                    "message": {"role": "assistant", "content": "", "thinking": "Long reasoning..."},
+                    "done_reason": "length",
+                }
+            ),
+        ):
+            with self.assertRaises(LLMError) as ctx:
+                provider.generate("hello", max_completion_tokens=256)
+        self.assertIn("done_reason='length'", str(ctx.exception))
+        self.assertIn("thinking", str(ctx.exception).lower())
+
+        with patch(
+            "llm.ollama_provider.urllib.request.urlopen",
+            return_value=FakeResponse(
+                {
+                    "message": {"role": "assistant", "content": "   "},
+                    "done_reason": "length",
+                }
+            ),
+        ):
+            with self.assertRaises(LLMError) as ctx:
+                provider.generate("hello", max_completion_tokens=256)
+        self.assertIn("done_reason='length'", str(ctx.exception))
+
+    def test_ollama_http_404_and_429_errors(self):
+        provider = OllamaProvider(model="missing:model", host="http://127.0.0.1:11434")
+        err_404 = urllib.error.HTTPError(
+            "http://127.0.0.1:11434/api/chat",
+            404,
+            "Not Found",
+            {},
+            None,
+        )
+        with patch("llm.ollama_provider.urllib.request.urlopen", side_effect=err_404):
+            with self.assertRaises(LLMError) as ctx:
+                provider.generate("hello")
+        self.assertEqual(ctx.exception.code, 404)
+        self.assertIn("missing:model", str(ctx.exception))
+
+        err_429 = urllib.error.HTTPError(
+            "http://127.0.0.1:11434/api/chat",
+            429,
+            "Too Many Requests",
+            {},
+            None,
+        )
+        with patch("llm.ollama_provider.urllib.request.urlopen", side_effect=err_429):
+            with self.assertRaises(LLMQuotaError) as ctx:
+                provider.generate("hello")
+        self.assertEqual(ctx.exception.code, 429)
 
     def test_empty_prompt_is_rejected(self):
         provider = GroqProvider(api_key="test-key", model="openai/gpt-oss-20b", client=MagicMock())
