@@ -408,3 +408,4 @@ class DuckDuckGoSearchProvider(BaseSearchProvider):
 def _is_transient_search_error(exc: Exception) -> bool:
     """Backward-compatible helper returning True for retryable transient/rate-limit errors."""
     return classify_search_error(exc) in {"transient", "rate_limit"}
+
