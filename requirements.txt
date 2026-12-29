@@ -1,2 +1,6 @@
-﻿google-genai
+google-genai
+groq
 python-dotenv
+httpx
+beautifulsoup4
+ddgs
