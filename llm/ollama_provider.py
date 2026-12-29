@@ -39,6 +39,7 @@ class OllamaProvider(BaseLLMProvider):
         model: str | None = None,
         host: str | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        think: bool = False,
     ) -> None:
         if model is None or host is None:
             load_dotenv()
@@ -56,17 +57,31 @@ class OllamaProvider(BaseLLMProvider):
         if not isinstance(host, str) or not host.strip():
             host = DEFAULT_HOST
 
+        if not isinstance(think, bool):
+            raise LLMConfigError(
+                f"think must be a boolean, got {think!r}.",
+                provider=self.name,
+            )
+
         super().__init__(model=model.strip())
         self.host = host.strip().rstrip("/")
         self.timeout = timeout
+        self.think = think
 
     def generate(self, prompt: str, **kwargs: Any) -> LLMResponse:
         messages = build_messages(prompt, kwargs.get("messages"))
         model = self.resolve_model(kwargs)
+        think = kwargs.get("think", self.think)
+        if not isinstance(think, bool):
+            raise LLMConfigError(
+                f"think must be a boolean, got {think!r}.",
+                provider=self.name,
+            )
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "stream": False,
+            "think": think,
         }
         options: dict[str, Any] = {}
         temperature = kwargs.get("temperature")
@@ -117,6 +132,25 @@ class OllamaProvider(BaseLLMProvider):
         message = body.get("message") if isinstance(body, dict) else None
         content = message.get("content") if isinstance(message, dict) else None
         text = content if isinstance(content, str) else ""
+        done_reason = body.get("done_reason") if isinstance(body, dict) else None
+        if (
+            isinstance(done_reason, str)
+            and done_reason.strip().lower() == "length"
+            and not text.strip()
+        ):
+            thinking = message.get("thinking") if isinstance(message, dict) else None
+            if isinstance(thinking, str) and thinking.strip():
+                raise LLMError(
+                    f"Ollama model {model!r} reached the token limit (done_reason='length') "
+                    "while generating thinking output, leaving message content empty. "
+                    "Increase max_completion_tokens or disable thinking mode (think=False).",
+                    provider=self.name,
+                )
+            raise LLMError(
+                f"Ollama model {model!r} reached the token limit (done_reason='length') "
+                "and returned empty message content. Increase max_completion_tokens.",
+                provider=self.name,
+            )
 
         metadata: dict[str, Any] = {}
         if kwargs.get("google_search"):
