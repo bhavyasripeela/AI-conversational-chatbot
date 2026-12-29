@@ -2,15 +2,22 @@ import os
 from dotenv import load_dotenv
 from google import genai
 
-load_dotenv()
 
-client = genai.Client(
-    api_key=os.getenv("GEMINI_API_KEY")
-)
+def main() -> None:
+    """Manual live Gemini single-prompt smoke test."""
+    load_dotenv()
 
-response = client.models.generate_content(
-    model="gemini-3.7-flash",
-    contents="Say hello in one sentence."
-)
+    client = genai.Client(
+        api_key=os.getenv("GEMINI_API_KEY")
+    )
 
-print(response.text)
+    response = client.models.generate_content(
+        model="gemini-3.7-flash",
+        contents="Say hello in one sentence."
+    )
+
+    print(response.text)
+
+
+if __name__ == "__main__":
+    main()
