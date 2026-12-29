@@ -2,24 +2,31 @@ import os
 from dotenv import load_dotenv
 from google import genai
 
-load_dotenv()
 
-client = genai.Client(
-    api_key=os.getenv("GEMINI_API_KEY")
-)
+def main() -> None:
+    """Manual live Gemini multi-turn chat smoke test."""
+    load_dotenv()
 
-chat = client.chats.create(
-    model="gemini-3.8-flash"
-)
+    client = genai.Client(
+        api_key=os.getenv("GEMINI_API_KEY")
+    )
 
-response = chat.send_message(
-    "My favorite programming language is Python."
-)
+    chat = client.chats.create(
+        model="gemini-3.8-flash"
+    )
 
-print("AI:", response.text)
+    response = chat.send_message(
+        "My favorite programming language is Python."
+    )
 
-response = chat.send_message(
-    "What is my favorite programming language?"
-)
+    print("AI:", response.text)
 
-print("AI:", response.text)
+    response = chat.send_message(
+        "What is my favorite programming language?"
+    )
+
+    print("AI:", response.text)
+
+
+if __name__ == "__main__":
+    main()
