@@ -94,6 +94,23 @@ Rules:
    - "suggested_agent": recommend one of:
      "planner_agent", "research_agent", "analysis_agent",
      "execution_agent", "document_agent", "review_agent"
+   - "verification_checks" (optional, recommended for "execution_agent" tasks): list of concrete
+     checks grounded directly in the user request. Use ONLY the exact field names shown below
+     (for example, use "text" — NEVER "expected_output" or "command"):
+     * {{"type": "file_exists", "path": "calculator.py"}}  (optional: "exists": true|false)
+     * {{"type": "file_non_empty", "path": "calculator.py"}}
+     * {{"type": "file_contains", "path": "calculator.py", "text": "def add"}}
+     * {{"type": "file_not_contains", "path": "calculator.py", "text": "TODO"}}
+     * {{"type": "python_syntax", "path": "calculator.py"}}
+     * {{"type": "json_valid", "path": "data.json"}}  (OR {{"type": "json_valid", "tool": "run_python"}})
+     * {{"type": "exit_code_zero", "tool": "run_python"}}
+     * {{"type": "exit_code", "tool": "run_command", "code": 0}}
+     * {{"type": "stdout_contains", "tool": "run_python", "text": "391"}}
+     * {{"type": "stdout_non_empty", "tool": "run_python"}}
+     * {{"type": "stdout_equals", "tool": "run_python", "text": "391"}}  (optional: "strip": true|false)
+     For Python scripts with requested output, include file_exists, file_non_empty, python_syntax,
+     exit_code_zero (tool="run_python"), and stdout_equals/stdout_contains ONLY when the user
+     explicitly specified that output. Omit or use [] for non-execution tasks.
    (Note: these agents are recommendations only; do not claim they have already run.)
 
 JSON Schema:
@@ -110,7 +127,8 @@ JSON Schema:
       "priority": "high | medium | low",
       "dependencies": [],
       "expected_outcome": "string",
-      "suggested_agent": "planner_agent | research_agent | analysis_agent | execution_agent | document_agent | review_agent"
+      "suggested_agent": "planner_agent | research_agent | analysis_agent | execution_agent | document_agent | review_agent",
+      "verification_checks": [{{"type": "file_exists", "path": "example.py"}}]
     }}
   ]
 }}
@@ -361,17 +379,35 @@ def validate_plan(plan: Any) -> dict[str, Any]:
                 f"Task {task_id} 'suggested_agent' must be one of {sorted(VALID_AGENTS)}, got {suggested_agent!r}."
             )
 
-        normalized_tasks.append(
-            {
-                "task_id": task_id,
-                "title": title.strip(),
-                "description": description.strip(),
-                "priority": priority.strip().lower(),
-                "dependencies": dependencies,
-                "expected_outcome": expected_outcome.strip(),
-                "suggested_agent": normalized_agent,
-            }
-        )
+        normalized_task: dict[str, Any] = {
+            "task_id": task_id,
+            "title": title.strip(),
+            "description": description.strip(),
+            "priority": priority.strip().lower(),
+            "dependencies": dependencies,
+            "expected_outcome": expected_outcome.strip(),
+            "suggested_agent": normalized_agent,
+        }
+
+        if "verification_checks" in task and task["verification_checks"] is not None:
+            raw_checks = task["verification_checks"]
+            if not isinstance(raw_checks, list):
+                raise ValueError(f"Task {task_id} 'verification_checks' must be a list.")
+            from execution.verifier import validate_verification_check
+
+            normalized_checks: list[dict[str, Any]] = []
+            for check_idx, check_item in enumerate(raw_checks, start=1):
+                try:
+                    cleaned_check = validate_verification_check(check_item)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Task {task_id} verification check #{check_idx} is invalid: {exc}"
+                    ) from exc
+                normalized_checks.append(cleaned_check)
+            if normalized_checks:
+                normalized_task["verification_checks"] = normalized_checks
+
+        normalized_tasks.append(normalized_task)
 
     for task in normalized_tasks:
         unknown_deps = [d for d in task["dependencies"] if d not in seen_ids]
