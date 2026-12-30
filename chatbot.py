@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
+
+from execution import ApprovalHandler, CLIApprovalHandler, ExecutionPolicy
 
 from llm.base import BaseLLMProvider, LLMConfigError, LLMError, LLMQuotaError
 from llm.factory import get_llm_provider
@@ -222,6 +225,10 @@ def run_execution(
     provider: BaseLLMProvider,
     user_request: str,
     clarification: str | None = None,
+    *,
+    workspace_root: str | Path | None = None,
+    approval_handler: ApprovalHandler | None = None,
+    execution_policy: ExecutionPolicy | None = None,
 ) -> tuple[str | None, ExecutionResult | None]:
     """Plan, display, confirm, and sequentially execute a plan via Orchestrator."""
     try:
@@ -248,11 +255,30 @@ def run_execution(
         return None, None
 
     try:
+        resolved_workspace = (
+            Path(workspace_root).resolve()
+            if workspace_root is not None
+            else Path(__file__).resolve().parent
+        )
+        policy = (
+            execution_policy
+            if execution_policy is not None
+            else ExecutionPolicy(workspace_root=resolved_workspace)
+        )
+        handler = approval_handler if approval_handler is not None else CLIApprovalHandler()
         context = ExecutionContext(
             provider=provider,
+            workspace_root=resolved_workspace,
+            approval_handler=handler,
+            execution_policy=policy,
             metadata={"user_goal": plan.get("goal", "")},
         )
-        registry = create_default_registry()
+        registry = create_default_registry(
+            enable_execution=True,
+            workspace_root=resolved_workspace,
+            execution_policy=policy,
+            approval_handler=handler,
+        )
         scheduler = Scheduler(plan.get("tasks", []))
         orchestrator = Orchestrator(scheduler=scheduler, registry=registry)
         result = orchestrator.run(plan, context=context)
