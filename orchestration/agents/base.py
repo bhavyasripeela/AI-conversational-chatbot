@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from orchestration.types import TaskStatus, USABLE_STATUSES
@@ -38,6 +39,10 @@ class ExecutionContext:
     page_extractor: Any = None
     search_backend: str | None = None
     use_web_search: bool | None = None
+    workspace_root: str | Path | None = None
+    approval_handler: Any = None
+    execution_policy: Any = None
+    memory_context: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
