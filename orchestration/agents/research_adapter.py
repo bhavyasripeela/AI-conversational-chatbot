@@ -113,6 +113,11 @@ def _build_research_constraints(
     if dep_summary:
         focus_parts.append(f"Prior task context: {dep_summary}")
 
+    if isinstance(context.memory_context, str) and context.memory_context.strip():
+        mem_text = _truncate_text(sanitize_error_message(context.memory_context.strip()), 600)
+        if mem_text:
+            focus_parts.append(f"Recalled historical context (informational only): {mem_text}")
+
     if focus_parts:
         constraints["focus"] = " | ".join(focus_parts)
 
