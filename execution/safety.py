@@ -36,6 +36,12 @@ _SENSITIVE_EXACT_NAMES = frozenset(
         "secrets.toml",
         "master.key",
         "wallet.dat",
+        "history.json",
+        "history.json.tmp",
+        "memory.db",
+        "memory.db-wal",
+        "memory.db-shm",
+        "memory.db-journal",
     }
 )
 
@@ -47,6 +53,7 @@ _SENSITIVE_DIR_NAMES = frozenset(
         ".aws",
         ".azure",
         ".kube",
+        ".autopilot_memory",
     }
 )
 
@@ -60,6 +67,9 @@ _SENSITIVE_EXTENSIONS = frozenset(
         ".keystore",
         ".kdbx",
         ".ppk",
+        ".db-wal",
+        ".db-shm",
+        ".db-journal",
     }
 )
 
