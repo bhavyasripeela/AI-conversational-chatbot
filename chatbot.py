@@ -12,8 +12,32 @@ from dotenv import load_dotenv
 
 from execution import ApprovalHandler, CLIApprovalHandler, ExecutionPolicy
 
-from llm.base import BaseLLMProvider, LLMConfigError, LLMError, LLMQuotaError
+from llm.base import (
+    BaseLLMProvider,
+    DEFAULT_CHAT_MAX_OUTPUT_TOKENS,
+    LLMConfigError,
+    LLMError,
+    LLMQuotaError,
+    resolve_max_completion_tokens,
+    validate_max_completion_tokens,
+)
 from llm.factory import get_llm_provider
+from memory import (
+    ConsentStatus,
+    DEFAULT_MAX_CONTEXT_CHARS,
+    DEFAULT_MAX_PERSISTED_MESSAGES,
+    DEFAULT_MAX_TURNS,
+    MemoryConsentManager,
+    MemoryError,
+    MemoryPolicy,
+    MemoryService,
+    ShortTermMemory,
+    bound_persisted_history,
+    extract_memory_command,
+    handle_memory_command,
+    redact_memory_secrets,
+    sanitize_history_entry,
+)
 from orchestration.agents import (
     ExecutionContext,
     create_default_registry,
@@ -27,7 +51,20 @@ from planner import PlannerError, create_plan
 load_dotenv()
 
 HISTORY_FILE = "history.json"
+CHAT_MAX_OUTPUT_TOKENS_ENV = "CHAT_MAX_OUTPUT_TOKENS"
 _CONFIRM_VALUES = frozenset({"y", "yes"})
+
+
+def resolve_chat_max_output_tokens(value: int | None = None) -> int:
+    """Resolve the normal-chat output-token limit (explicit arg > env var > default)."""
+    if value is not None:
+        validated = validate_max_completion_tokens(value)
+        assert validated is not None
+        return validated
+    return resolve_max_completion_tokens(
+        CHAT_MAX_OUTPUT_TOKENS_ENV,
+        DEFAULT_CHAT_MAX_OUTPUT_TOKENS,
+    )
 
 
 def extract_plan_request(user_input: str) -> str | None:
@@ -174,21 +211,88 @@ def load_history(path: str = HISTORY_FILE) -> list[dict[str, Any]]:
         print(f"Warning: Expected a list in {path}. Starting fresh history.", flush=True)
         return []
 
-    return data
+    return [entry for entry in data if isinstance(entry, dict)]
 
 
-def save_history(history: list[dict[str, Any]], path: str = HISTORY_FILE) -> None:
-    """Persist conversation history atomically using a temporary file."""
+def save_history(
+    history: list[dict[str, Any]],
+    path: str = HISTORY_FILE,
+    *,
+    max_messages: int = DEFAULT_MAX_PERSISTED_MESSAGES,
+) -> None:
+    """Persist secret-redacted, bounded conversation history atomically."""
+    sanitized = bound_persisted_history(history, max_messages=max_messages)
     tmp_path = f"{path}.tmp"
     with open(tmp_path, "w", encoding="utf-8") as file:
-        json.dump(history, file, indent=4)
+        json.dump(sanitized, file, indent=4)
     os.replace(tmp_path, path)
+
+
+def init_memory_service(
+    workspace_root: str | Path | None = None,
+    *,
+    policy: MemoryPolicy | None = None,
+) -> MemoryService:
+    """Safely initialize MemoryService inside .autopilot_memory/ without crashing chat."""
+    resolved_workspace = (
+        Path(workspace_root).resolve()
+        if workspace_root is not None
+        else Path(__file__).resolve().parent
+    )
+    active_policy = policy if policy is not None else MemoryPolicy(auto_capture_permanent=False)
+    try:
+        return MemoryService(workspace_root=resolved_workspace, policy=active_policy)
+    except (MemoryError, OSError, ValueError) as exc:
+        print(
+            f"Warning: Memory storage unavailable ({sanitize_error_message(str(exc))}). "
+            "Continuing without permanent memory.",
+            flush=True,
+        )
+        return MemoryService(store=None, policy=active_policy)
+
+
+def _maybe_prompt_save_outcome(
+    goal: str,
+    result: ExecutionResult,
+    memory_service: MemoryService | None,
+    consent_manager: MemoryConsentManager | None,
+) -> None:
+    """Offer to save an eligible completed outcome only when user explicitly opted in."""
+    if memory_service is None or consent_manager is None:
+        return
+    if memory_service.store is None or not consent_manager.allows_outcome_prompt():
+        return
+    provenance = memory_service._classify_outcome_provenance(result)
+    if provenance is None:
+        return
+    safe_goal = redact_memory_secrets(goal)
+    try:
+        answer = input(
+            f"Save {provenance.value} outcome for '{safe_goal}' to permanent memory? [y/N]: "
+        ).strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        print("\nOutcome not saved to memory.", flush=True)
+        return
+    if answer not in _CONFIRM_VALUES:
+        return
+    try:
+        saved = memory_service.record_verified_outcome(
+            goal,
+            result,
+            consent=ConsentStatus.EXPLICIT,
+        )
+        if saved is not None:
+            print(f"Saved memory [{saved.record_id}] ({saved.provenance.value}).", flush=True)
+    except (MemoryError, ValueError) as exc:
+        print(f"Memory could not be saved: {sanitize_error_message(str(exc))}", flush=True)
 
 
 def run_planner(
     provider: BaseLLMProvider,
     user_request: str,
     clarification: str | None = None,
+    *,
+    memory_context: str | None = None,
 ) -> str | None:
     """Generate and print a plan. Return original request if clarification is needed."""
     try:
@@ -197,6 +301,7 @@ def run_planner(
             provider.model,
             user_request,
             clarification=clarification,
+            memory_context=memory_context,
         )
     except PlannerError as exc:
         print(f"Planner error: {sanitize_error_message(str(exc))}", flush=True)
@@ -229,6 +334,9 @@ def run_execution(
     workspace_root: str | Path | None = None,
     approval_handler: ApprovalHandler | None = None,
     execution_policy: ExecutionPolicy | None = None,
+    memory_context: str | None = None,
+    memory_service: MemoryService | None = None,
+    consent_manager: MemoryConsentManager | None = None,
 ) -> tuple[str | None, ExecutionResult | None]:
     """Plan, display, confirm, and sequentially execute a plan via Orchestrator."""
     try:
@@ -237,6 +345,7 @@ def run_execution(
             provider.model,
             user_request,
             clarification=clarification,
+            memory_context=memory_context,
         )
     except PlannerError as exc:
         print(f"Planner error: {sanitize_error_message(str(exc))}", flush=True)
@@ -271,6 +380,7 @@ def run_execution(
             workspace_root=resolved_workspace,
             approval_handler=handler,
             execution_policy=policy,
+            memory_context=memory_context,
             metadata={"user_goal": plan.get("goal", "")},
         )
         registry = create_default_registry(
@@ -297,109 +407,229 @@ def run_execution(
         return None, None
 
     print(format_execution_result(plan, result), flush=True)
+    _maybe_prompt_save_outcome(plan.get("goal", ""), result, memory_service, consent_manager)
     return None, result
 
 
-def main() -> None:
+def main(
+    *,
+    max_turns: int = DEFAULT_MAX_TURNS,
+    max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
+    max_persisted_messages: int = DEFAULT_MAX_PERSISTED_MESSAGES,
+    memory_service: MemoryService | None = None,
+    workspace_root: str | Path | None = None,
+    max_output_tokens: int | None = None,
+    stream: bool = False,
+) -> None:
     """Run the interactive AutoPilot AI chatbot loop."""
     try:
         provider = get_llm_provider()
+        chat_max_tokens = resolve_chat_max_output_tokens(max_output_tokens)
     except LLMConfigError as exc:
         print(f"Configuration error: {sanitize_error_message(str(exc))}", flush=True)
         return
 
     history = load_history()
+    short_term = ShortTermMemory(
+        max_turns=max_turns,
+        max_chars=max_chars,
+        max_persisted_messages=max_persisted_messages,
+    )
+    owns_memory_service = memory_service is None
+    active_memory = (
+        memory_service
+        if memory_service is not None
+        else init_memory_service(workspace_root=workspace_root)
+    )
+    consent_manager = MemoryConsentManager()
     pending_request: str | None = None
     pending_mode: str | None = None
 
     print(
         f"AutoPilot AI Chatbot ready (provider={provider.name}, model={provider.model}). "
-        "Commands: /plan <goal>, /execute <goal>, /cancel, exit.",
+        "Commands: /plan <goal>, /execute <goal>, /memory help, /cancel, exit.",
         flush=True,
     )
 
-    while True:
-        try:
-            user_input = input("You: ")
-        except (KeyboardInterrupt, EOFError):
-            print("\nGoodbye!", flush=True)
-            break
+    try:
+        while True:
+            try:
+                user_input = input("You: ")
+            except (KeyboardInterrupt, EOFError):
+                print("\nGoodbye!", flush=True)
+                break
 
-        stripped = user_input.strip()
-        if stripped.lower() in {"exit", "quit"}:
-            print("Goodbye!", flush=True)
-            break
-        if not stripped:
-            continue
+            stripped = user_input.strip()
+            if stripped.lower() in {"exit", "quit"}:
+                print("Goodbye!", flush=True)
+                break
+            if not stripped:
+                continue
 
-        if stripped.lower() == "/cancel":
-            if pending_mode == "execute":
-                pending_request = None
-                pending_mode = None
-                print("Execution planning cancelled. Back to normal chat.", flush=True)
-            else:
-                pending_request = None
-                pending_mode = None
-                print("Planning cancelled. Back to normal chat.", flush=True)
-            continue
+            if stripped.lower() == "/cancel":
+                short_term.working_state.active_goal = None
+                if pending_mode == "execute":
+                    pending_request = None
+                    pending_mode = None
+                    print("Execution planning cancelled. Back to normal chat.", flush=True)
+                else:
+                    pending_request = None
+                    pending_mode = None
+                    print("Planning cancelled. Back to normal chat.", flush=True)
+                continue
 
-        if pending_request is not None:
-            if pending_mode == "execute":
-                pending_request, _ = run_execution(
+            memory_cmd = extract_memory_command(stripped)
+            if memory_cmd is not None:
+                handle_memory_command(memory_cmd, active_memory, consent_manager)
+                continue
+
+            if pending_request is not None:
+                mem_ctx = active_memory.retrieve_context(f"{pending_request} {stripped}") or None
+                if pending_mode == "execute":
+                    pending_request, exec_res = run_execution(
+                        provider,
+                        pending_request,
+                        clarification=stripped,
+                        workspace_root=workspace_root,
+                        memory_context=mem_ctx,
+                        memory_service=active_memory,
+                        consent_manager=consent_manager,
+                    )
+                    if exec_res is not None:
+                        short_term.working_state.last_plan_goal = exec_res.goal
+                        short_term.working_state.last_execution_status = exec_res.status.value
+                    pending_mode = "execute" if pending_request is not None else None
+                else:
+                    pending_request = run_planner(
+                        provider,
+                        pending_request,
+                        clarification=stripped,
+                        memory_context=mem_ctx,
+                    )
+                    pending_mode = "plan" if pending_request is not None else None
+                continue
+
+            execute_request = extract_execute_request(stripped)
+            if execute_request is not None:
+                if not execute_request:
+                    print("Usage: /execute <your goal or task>", flush=True)
+                    continue
+                short_term.working_state.active_goal = execute_request
+                mem_ctx = active_memory.retrieve_context(execute_request) or None
+                pending_request, exec_res = run_execution(
                     provider,
-                    pending_request,
-                    clarification=stripped,
+                    execute_request,
+                    workspace_root=workspace_root,
+                    memory_context=mem_ctx,
+                    memory_service=active_memory,
+                    consent_manager=consent_manager,
                 )
+                if exec_res is not None:
+                    short_term.working_state.last_plan_goal = exec_res.goal
+                    short_term.working_state.last_execution_status = exec_res.status.value
                 pending_mode = "execute" if pending_request is not None else None
-            else:
+                continue
+
+            plan_request = extract_plan_request(stripped)
+            if plan_request is not None:
+                if not plan_request:
+                    print("Usage: /plan <your goal or task>", flush=True)
+                    continue
+                short_term.working_state.active_goal = plan_request
+                short_term.working_state.last_plan_goal = plan_request
+                mem_ctx = active_memory.retrieve_context(plan_request) or None
                 pending_request = run_planner(
                     provider,
-                    pending_request,
-                    clarification=stripped,
+                    plan_request,
+                    memory_context=mem_ctx,
                 )
                 pending_mode = "plan" if pending_request is not None else None
-            continue
-
-        execute_request = extract_execute_request(stripped)
-        if execute_request is not None:
-            if not execute_request:
-                print("Usage: /execute <your goal or task>", flush=True)
                 continue
-            pending_request, _ = run_execution(provider, execute_request)
-            pending_mode = "execute" if pending_request is not None else None
-            continue
 
-        plan_request = extract_plan_request(stripped)
-        if plan_request is not None:
-            if not plan_request:
-                print("Usage: /plan <your goal or task>", flush=True)
-                continue
-            pending_request = run_planner(provider, plan_request)
-            pending_mode = "plan" if pending_request is not None else None
-            continue
+            user_message = {"role": "user", "parts": [{"text": user_input}]}
+            messages = short_term.build_context_messages(history, pending_user_message=user_message)
+            mem_ctx = active_memory.retrieve_context(user_input)
+            if mem_ctx:
+                messages = [{"role": "user", "content": mem_ctx}] + messages
 
-        user_message = {"role": "user", "parts": [{"text": user_input}]}
-        pending_history = history + [user_message]
-        messages = _history_to_messages(pending_history)
+            if stream:
+                chunks: list[str] = []
+                started_output = False
+                try:
+                    for chunk in provider.stream_generate(
+                        user_input,
+                        messages=messages,
+                        max_completion_tokens=chat_max_tokens,
+                    ):
+                        if not isinstance(chunk, str):
+                            raise LLMError(
+                                "Provider returned a malformed non-string streaming chunk.",
+                                provider=provider.name,
+                            )
+                        if not chunk:
+                            continue
+                        if not started_output:
+                            print("AI: ", end="", flush=True)
+                            started_output = True
+                        print(chunk, end="", flush=True)
+                        chunks.append(chunk)
+                    if started_output:
+                        print(flush=True)
+                except NotImplementedError as exc:
+                    if started_output:
+                        print(flush=True)
+                    print(
+                        f"Streaming error: {sanitize_error_message(str(exc))}",
+                        flush=True,
+                    )
+                    continue
+                except LLMQuotaError as exc:
+                    if started_output:
+                        print(flush=True)
+                    print(f"Quota error: {sanitize_error_message(str(exc))}", flush=True)
+                    continue
+                except LLMError as exc:
+                    if started_output:
+                        print(flush=True)
+                    print(f"LLM error: {sanitize_error_message(str(exc))}", flush=True)
+                    continue
 
-        try:
-            response = provider.generate(user_input, messages=messages)
-        except LLMQuotaError as exc:
-            print(f"Quota error: {sanitize_error_message(str(exc))}", flush=True)
-            continue
-        except LLMError as exc:
-            print(f"LLM error: {sanitize_error_message(str(exc))}", flush=True)
-            continue
+                reply = "".join(chunks).strip()
+                if not reply:
+                    print("Received an empty response from the model. Nothing was saved.", flush=True)
+                    continue
+            else:
+                try:
+                    response = provider.generate(
+                        user_input,
+                        messages=messages,
+                        max_completion_tokens=chat_max_tokens,
+                    )
+                except LLMQuotaError as exc:
+                    print(f"Quota error: {sanitize_error_message(str(exc))}", flush=True)
+                    continue
+                except LLMError as exc:
+                    print(f"LLM error: {sanitize_error_message(str(exc))}", flush=True)
+                    continue
 
-        reply = (getattr(response, "text", None) or "").strip()
-        if not reply:
-            print("Received an empty response from the model. Nothing was saved.", flush=True)
-            continue
+                reply = (getattr(response, "text", None) or "").strip()
+                if not reply:
+                    print("Received an empty response from the model. Nothing was saved.", flush=True)
+                    continue
 
-        print(f"AI: {reply}", flush=True)
-        history.append(user_message)
-        history.append({"role": "model", "parts": [{"text": reply}]})
-        save_history(history)
+                print(f"AI: {reply}", flush=True)
+
+            redacted_user = sanitize_history_entry(user_message)
+            redacted_model = sanitize_history_entry({"role": "model", "parts": [{"text": reply}]})
+            if redacted_user is not None:
+                history.append(redacted_user)
+            if redacted_model is not None:
+                history.append(redacted_model)
+            history = short_term.prepare_for_persistence(history)
+            save_history(history)
+    finally:
+        if owns_memory_service:
+            active_memory.close()
 
 
 if __name__ == "__main__":
