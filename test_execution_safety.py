@@ -181,6 +181,13 @@ class TestPathSafety(unittest.TestCase):
             "config/credentials.json",
             "config/secrets.yaml",
             ".netrc",
+            "history.json",
+            "history.json.tmp",
+            ".autopilot_memory/memory.db",
+            ".autopilot_memory/memory.db-wal",
+            ".autopilot_memory/memory.db-shm",
+            ".autopilot_memory/memory.db-journal",
+            ".autopilot_memory/custom.txt",
         ]
         for path in sensitive:
             with self.subTest(path=path):
